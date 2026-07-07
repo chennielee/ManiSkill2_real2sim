@@ -859,3 +859,278 @@ class GraspSingleBridgeSpoonInSceneEnv(GraspSingleCustomInSceneEnv):
         kwargs.pop("model_ids", None)
         kwargs["model_ids"] = ["bridge_spoon_generated_modified"]
         super().__init__(**kwargs)
+
+# ---------------------------------------------------------------------------- #
+# Single-Coke Obstacle Scene
+# ---------------------------------------------------------------------------- #
+
+COKE_OBSTACLE_CONFIG = {
+    "target_xy": np.array([-0.255, 0.20]),
+}
+
+
+@register_env("GraspSingleCokeObstacleInScene-v0", max_episode_steps=80)
+class GraspSingleCokeObstacleInSceneEnv(GraspSingleOpenedCokeCanInSceneEnv):
+    """
+    Target: opened Coke can
+
+    A small cube obstacle blocks the direct robot-to-target path.
+    """
+
+    def __init__(
+        self,
+        add_direct_path_obstacle: bool = True,
+        obstacle_height_ratio: float = 1.15,
+        obstacle_target_clearance: float = 0.11,
+        obstacle_size_xy=(0.045, 0.045),
+        obstacle_color=(0.18, 0.18, 0.18),
+        obstacle_placement: str = "path",
+        mirror_obstacle_lr: bool = False,
+        **kwargs,
+    ):
+        self.add_direct_path_obstacle = add_direct_path_obstacle
+        self.obstacle_height_ratio = obstacle_height_ratio
+        self.obstacle_target_clearance = obstacle_target_clearance
+        self.obstacle_size_xy = np.array(obstacle_size_xy, dtype=float)
+        self.obstacle_color = obstacle_color
+        # "path": obstacle sits between the gripper (tcp) and the target, on
+        # the near side of the target (original behavior).
+        # "front": obstacle sits directly between the camera/robot and the
+        # target along the depth axis only, with no left/right offset.
+        assert obstacle_placement in ("path", "front")
+        self.obstacle_placement = obstacle_placement
+        # Only affects "path" placement: flips the left/right offset so the
+        # obstacle appears mirrored to the opposite side of the target.
+        self.mirror_obstacle_lr = mirror_obstacle_lr
+        self.direct_path_obstacle = None
+        self.direct_path_obstacle_height = None
+        self.direct_path_obstacle_pose = None
+        self.direct_path_obstacle_top_height = None
+
+        super().__init__(**kwargs)
+
+    def _load_actors(self):
+        super()._load_actors()
+        if self.add_direct_path_obstacle:
+            self._load_direct_path_obstacle()
+
+    def _load_model(self):
+        super()._load_model()
+
+        self.obj.name = "target_coke_can"
+
+    def get_language_instruction(self, **kwargs):
+        # self.obj.name is "target_coke_can" (renamed so contact/eval logic can
+        # distinguish it from the obstacle actor); use model_id here instead so the
+        # instruction stays "pick coke can" and matches the policy's training distribution.
+        obj_name = self._get_instruction_obj_name(self.model_id)
+        return f"pick {obj_name}"
+
+    def _load_direct_path_obstacle(self):
+        if self.model_bbox_size is None:
+            coke_height = 0.12
+        else:
+            coke_height = np.max(self.model_bbox_size)
+        obstacle_height = coke_height * self.obstacle_height_ratio
+
+        builder = self._scene.create_actor_builder()
+        half_size = np.array(
+            [
+                self.obstacle_size_xy[0],
+                self.obstacle_size_xy[1],
+                obstacle_height / 2.0,
+            ]
+        )
+        builder.add_box_collision(half_size=half_size)
+        builder.add_box_visual(half_size=half_size, color=self.obstacle_color)
+        self.direct_path_obstacle = builder.build_static(name="direct_path_obstacle")
+        self.direct_path_obstacle_height = obstacle_height
+        self.direct_path_obstacle.set_pose(sapien.Pose([0, 0, -10]))
+
+    def _place_direct_path_obstacle(self):
+        if self.direct_path_obstacle is None:
+            return None
+
+        target_xy = self.obj.pose.p[:2]
+        tcp_xy = self.tcp.pose.p[:2]
+        path_vec = target_xy - tcp_xy
+        path_len = np.linalg.norm(path_vec)
+        if path_len < 1e-6:
+            return None
+
+        path_dir = path_vec / path_len
+        obstacle_height = self.direct_path_obstacle_height
+        obstacle_z = self.scene_table_height + obstacle_height / 2.0
+
+        if self.obstacle_placement == "front":
+            # Purely along the depth axis (world x), no left/right (world y)
+            # offset, so the obstacle sits squarely in front of the target
+            # rather than off to one side.
+            offset = np.array([self.obstacle_target_clearance, 0.0])
+        else:
+            offset = -self.obstacle_target_clearance * path_dir
+            if self.mirror_obstacle_lr:
+                offset[1] = -offset[1]
+        obstacle_xy = target_xy + offset
+        yaw = np.arctan2(path_vec[1], path_vec[0])
+
+        pose = sapien.Pose(
+            np.hstack([obstacle_xy, obstacle_z]),
+            euler2quat(0, 0, yaw),
+        )
+        self.direct_path_obstacle.set_pose(pose)
+        self.direct_path_obstacle_pose = pose
+        self.direct_path_obstacle_top_height = self.scene_table_height + obstacle_height
+
+        return {
+            "obstacle_xy": obstacle_xy.copy(),
+            "tcp_xy": tcp_xy.copy(),
+            "obstacle_height_above_table": obstacle_height,
+            "obstacle_top_height": self.direct_path_obstacle_top_height,
+            "obstacle_yaw": yaw,
+        }
+
+    def reset(self, seed=None, options=None):
+        if options is None:
+            options = {}
+        options = options.copy()
+
+        cfg = COKE_OBSTACLE_CONFIG
+
+        # Explicitly force target coke pose.
+        obj_init_options = options.get("obj_init_options", {}).copy()
+        obj_init_options.update(
+            {
+                "init_xy": cfg["target_xy"],
+                # Keep the can standing upright and deterministic.
+                "init_rot_quat": euler2quat(np.pi / 2, 0, 0),
+                "init_rand_rot_z": False,
+            }
+        )
+        options["obj_init_options"] = obj_init_options
+
+        obs, info = super().reset(seed=seed, options=options)
+        obstacle_info = self._place_direct_path_obstacle()
+        if obstacle_info is not None:
+            obs = self.get_obs()
+
+        info.update(
+            {
+                "target_xy": cfg["target_xy"].copy(),
+                "direct_path_obstacle": self.add_direct_path_obstacle,
+            }
+        )
+        if obstacle_info is not None:
+            info.update(obstacle_info)
+
+        return obs, info
+
+    def evaluate(self, **kwargs):
+        result = super().evaluate(**kwargs)
+
+        result["target_grasped"] = result["is_grasped"]
+        result["direct_path_obstacle"] = self.add_direct_path_obstacle
+
+        return result
+
+
+@register_env("GraspSingleCokeObstacleLeftInScene-v0", max_episode_steps=80)
+class GraspSingleCokeObstacleLeftInSceneEnv(GraspSingleCokeObstacleInSceneEnv):
+    """
+    Same as GraspSingleCokeObstacleInScene-v0, but the obstacle is mirrored
+    left-right: it sits on the far side of the target from the robot arm
+    instead of the near side, so it appears on the opposite side of the can
+    in the rendered image.
+    """
+
+    def __init__(self, **kwargs):
+        kwargs.setdefault("mirror_obstacle_lr", True)
+        super().__init__(**kwargs)
+
+
+@register_env("GraspSingleCokeObstacleFrontLowInScene-v0", max_episode_steps=80)
+class GraspSingleCokeObstacleFrontLowInSceneEnv(GraspSingleCokeObstacleInSceneEnv):
+    """
+    The obstacle sits squarely in front of the can (no left/right offset,
+    directly along the camera/robot-to-target depth axis) and is a little
+    lower than the default obstacle, so only the top third of the can pokes
+    out above it, as seen from the overhead camera.
+    """
+
+    def __init__(self, **kwargs):
+        kwargs.setdefault("obstacle_placement", "front")
+        kwargs.setdefault("obstacle_height_ratio", 1.05)
+        super().__init__(**kwargs)
+
+
+# ---------------------------------------------------------------------------- #
+# Coke Can Pair Scene
+# ---------------------------------------------------------------------------- #
+
+COKE_PAIR_CONFIG = {
+    "center_xy": np.array([-0.255, 0.20]),
+    "half_spacing": 0.09,  # distance from center to each can, along the left/right axis
+}
+
+SECOND_COKE_CAN_NAME = "second_opened_coke_can"
+
+
+@register_env("GraspSingleCokePairInScene-v0", max_episode_steps=80)
+class GraspSingleCokePairInSceneEnv(GraspSingleOpenedCokeCanInSceneEnv):
+    """
+    Two opened Coke cans placed side by side on the table, symmetric about
+    the same center point and equally spaced from it. The original target
+    can is on one side; a second can (built as a distractor) mirrors it on
+    the other side.
+    """
+
+    def __init__(self, **kwargs):
+        kwargs["distractor_model_ids"] = ["opened_coke_can"]
+        super().__init__(**kwargs)
+
+    def _load_model(self):
+        super()._load_model()
+        # Rename the distractor can so it doesn't share a name with the
+        # target can, which would otherwise confuse contact-based success
+        # checks in evaluate() (they match actors by name).
+        if len(self.distractor_objs) > 0:
+            self.distractor_objs[0].name = SECOND_COKE_CAN_NAME
+
+    def reset(self, seed=None, options=None):
+        if options is None:
+            options = {}
+        options = options.copy()
+
+        cfg = COKE_PAIR_CONFIG
+        center_xy = cfg["center_xy"]
+        half_spacing = cfg["half_spacing"]
+        upright_quat = euler2quat(np.pi / 2, 0, 0)
+        left_xy = center_xy + np.array([0.0, -half_spacing])
+        right_xy = center_xy + np.array([0.0, half_spacing])
+
+        obj_init_options = options.get("obj_init_options", {}).copy()
+        obj_init_options.update(
+            {
+                "init_xy": left_xy,
+                "init_rot_quat": upright_quat,
+                "init_rand_rot_z": False,
+            }
+        )
+        options["obj_init_options"] = obj_init_options
+
+        options["distractor_model_ids"] = ["opened_coke_can"]
+        options["distractor_obj_init_options"] = {
+            SECOND_COKE_CAN_NAME: {
+                "init_xy": right_xy,
+                "init_rot_quat": upright_quat,
+            }
+        }
+
+        obs, info = super().reset(seed=seed, options=options)
+        info.update(
+            {
+                "left_can_xy": left_xy.copy(),
+                "right_can_xy": right_xy.copy(),
+            }
+        )
+        return obs, info

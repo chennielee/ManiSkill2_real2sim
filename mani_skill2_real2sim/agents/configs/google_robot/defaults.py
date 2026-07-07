@@ -333,34 +333,56 @@ class GoogleRobotDefaultConfig:
 
     @property
     def cameras(self):
-        return CameraConfig(
-            uid="overhead_camera",
-            p=[0, 0, 0],
-            q=[
-                0.5,
-                0.5,
-                -0.5,
-                0.5,
-            ],  # SAPIEN uses ros camera convention; the rotation matrix of link_camera's pose is in opencv convention, so we need to transform it to ros convention
-            width=640,
-            height=512,
-            actor_uid="link_camera",
-            intrinsic=np.array([[425.0, 0, 320.0], [0, 425.0, 256.0], [0, 0, 1]]),
-        )
+        return [
+            CameraConfig(
+                uid="overhead_camera",
+                p=[0, 0, 0],
+                q=[
+                    0.5,
+                    0.5,
+                    -0.5,
+                    0.5,
+                ],  # SAPIEN uses ros camera convention; the rotation matrix of link_camera's pose is in opencv convention, so we need to transform it to ros convention
+                width=640,
+                height=512,
+                actor_uid="link_camera",
+                intrinsic=np.array([[425.0, 0, 320.0], [0, 425.0, 256.0], [0, 0, 1]]),
+            ),
+            CameraConfig(
+                uid="wrist_camera",
+                p=[0.02, 0.0, 0.0],
+                q=[0.5, 0.5, -0.5, 0.5],
+                width=320,
+                height=240,
+                actor_uid="link_gripper_tcp",
+                intrinsic=np.array([[220.0, 0, 160.0], [0, 220.0, 120.0], [0, 0, 1]]),
+            ),
+        ]
 
 
 class GoogleRobotManualTunedIntrinsicConfig(GoogleRobotDefaultConfig):
     @property
     def cameras(self):
-        return CameraConfig(
-            uid="overhead_camera",
-            p=[0, 0, 0],
-            q=[0.5, 0.5, -0.5, 0.5],
-            width=640,
-            height=512,
-            actor_uid="link_camera",
-            intrinsic=np.array([[425.0, 0, 305.0], [0, 413.1, 233.0], [0, 0, 1]]),
-        )
+        return [
+            CameraConfig(
+                uid="overhead_camera",
+                p=[0, 0, 0],
+                q=[0.5, 0.5, -0.5, 0.5],
+                width=640,
+                height=512,
+                actor_uid="link_camera",
+                intrinsic=np.array([[425.0, 0, 305.0], [0, 413.1, 233.0], [0, 0, 1]]),
+            ),
+            CameraConfig(
+                uid="wrist_camera",
+                p=[0.02, 0.0, 0.0],
+                q=[0.5, 0.5, -0.5, 0.5],
+                width=320,
+                height=240,
+                actor_uid="link_gripper_tcp",
+                intrinsic=np.array([[220.0, 0, 160.0], [0, 220.0, 120.0], [0, 0, 1]]),
+            ),
+        ]
 
 
 class GoogleRobotStaticBaseConfig(GoogleRobotDefaultConfig):
